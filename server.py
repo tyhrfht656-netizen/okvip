@@ -102,7 +102,6 @@ def load_state():
                     data.setdefault("stableCount", 0)
                     data.setdefault("isReady", False)
 
-                    # Tự động đồng bộ tổng thắng/thua từ evalLogs nếu file state cũ chưa có
                     logs = data.get("evalLogs", [])
                     if "totalWins" not in data or "totalLosses" not in data:
                         data["totalWins"] = sum(1 for x in logs if x.get("status") == "WIN")
