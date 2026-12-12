@@ -1,5 +1,4 @@
 import json
-import math
 import os
 import re
 import subprocess
@@ -11,13 +10,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 # ================= CẤU HÌNH HỆ THỐNG =================
-API_STATE = "https://draw.ar-lottery01.com/K3/K3_1M.json?ts={ts}"
-API_HISTORY = "https://draw.ar-lottery01.com/K3/K3_1M/GetHistoryIssuePage.json?pageNo=1&pageSize=100&ts={ts}"
+STATE_ENDPOINTS = [
+    "https://draw.ar-lottery01.com/K3/K3_1M.json?ts={ts}",
+    "https://api.bdg88zf.com/api/webapi/GetK3GameIssue?ts={ts}",
+]
+
+HISTORY_ENDPOINTS = [
+    "https://draw.ar-lottery01.com/K3/K3_1M/GetHistoryIssuePage.json?pageNo=1&pageSize=100&ts={ts}",
+    "https://api.bdg88zf.com/api/webapi/GetK3HistoryIssue?pageNo=1&pageSize=100&ts={ts}",
+]
+
 STATE_FILE = "k3_state.json"
 
 HOST = os.getenv("HOST", "0.0.0.0")
 PORT = int(os.getenv("PORT", "8080"))
-MIN_STABLE_SESSIONS = 30  # Bắt buộc đủ 30 phiên ổn định mới phân tích & dự đoán
+MIN_STABLE_SESSIONS = 30  # Bắt buộc đủ 30 phiên liên tục ổn định mới phân tích & dự đoán
 POLL_INTERVAL = 3.0       # Nạp dữ liệu liên tục mỗi 3 giây
 
 # Tùy chọn Telegram & Public Tunnel
@@ -47,20 +54,27 @@ def code(side):
     return "L" if side == LON else "N"
 
 
-def fetch_json(url, timeout=8):
+def fetch_json(url, timeout=10):
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0.0.0",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
             "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+            "Origin": "https://draw.ar-lottery01.com",
+            "Referer": "https://draw.ar-lottery01.com/",
             "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
         },
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        raw = resp.read().decode("utf-8", errors="replace")
+        return json.loads(raw)
 
 
 def parse_item(item):
+    if not isinstance(item, dict):
+        return None
     issue = str(item.get("issueNumber") or item.get("issue") or "").strip()
     if not issue.isdigit():
         return None
@@ -71,7 +85,7 @@ def parse_item(item):
         dice_str = "-".join(map(str, dice))
         is_triple = (dice[0] == dice[1] == dice[2])
     else:
-        total = int(item.get("sum") or 0)
+        total = int(item.get("sum") or item.get("total") or 0)
         dice_str = ""
         is_triple = False
     if total < 3 or total > 18:
@@ -85,6 +99,46 @@ def parse_item(item):
         "isTriple": is_triple,
         "numsText": f"{dice_str}={total}" if dice_str else f"Tổng {total}",
     }
+
+
+def fetch_history_with_fallback(ts):
+    last_err = None
+    for tpl in HISTORY_ENDPOINTS:
+        url = tpl.format(ts=ts)
+        try:
+            payload = fetch_json(url, timeout=10)
+            data_obj = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+            raw_list = (
+                data_obj.get("list")
+                or payload.get("list")
+                or (payload.get("data") if isinstance(payload.get("data"), list) else [])
+                or []
+            )
+            parsed = [x for x in (parse_item(it) for it in raw_list) if x]
+            if parsed:
+                return parsed
+        except Exception as e:
+            last_err = e
+            print(f"[FETCH ERR] {url} -> {e}")
+    if last_err:
+        print(f"[WARN] Không lấy được dữ liệu lịch sử: {last_err}")
+    return []
+
+
+def fetch_current_issue_with_fallback(ts):
+    for tpl in STATE_ENDPOINTS:
+        url = tpl.format(ts=ts)
+        try:
+            payload = fetch_json(url, timeout=8)
+            data_obj = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+            cur = payload.get("current") or data_obj.get("current") or data_obj
+            if isinstance(cur, dict):
+                cand = str(cur.get("issueNumber") or cur.get("issue") or "").strip()
+                if cand.isdigit():
+                    return cand
+        except Exception:
+            continue
+    return ""
 
 
 def load_state():
@@ -292,7 +346,7 @@ def predict_next_issue(state, next_issue):
     if stable_cnt < MIN_STABLE_SESSIONS:
         return {
             "ready": False,
-            "issue": next_issue,
+            "issue": next_issue or "--",
             "side": None,
             "pickVi": "ĐANG NẠP DỮ LIỆU",
             "confPct": 0.0,
@@ -484,111 +538,105 @@ def predict_next_issue(state, next_issue):
 
 def run_cycle():
     ts = int(time.time() * 1000)
-    hist_payload = fetch_json(API_HISTORY.format(ts=ts))
-    raw_list = (hist_payload.get("data") or {}).get("list") or hist_payload.get("list") or []
-    parsed = [x for x in (parse_item(it) for it in raw_list) if x]
-    if not parsed:
-        print("[WARN] Không lấy được dữ liệu lịch sử K3 1M")
-        return
+    parsed = fetch_history_with_fallback(ts)
 
     with STATE_LOCK:
         state = load_state()
-        added_count = update_online_learning(state, parsed)
-        latest = state["history"][-1]
-        by_issue = {x["issue"]: x for x in state["history"]}
+        added_count = update_online_learning(state, parsed) if parsed else 0
 
-        # 1. Chấm kết quả phiên dự đoán trước đó & cập nhật Tổng Thắng / Tổng Thua
-        pred = state.get("activePrediction")
-        if pred and pred.get("ready") and pred.get("issue") in by_issue:
-            actual = by_issue[pred["issue"]]
-            is_win = pred["side"] == actual["result"]
-            delta = 0.95 if is_win else -1.0
-            state["netPnl"] = round(float(state.get("netPnl", 0.0)) + delta, 2)
+        stable_cnt = count_contiguous_tail(state["history"])
+        state["stableCount"] = stable_cnt
+        state["isReady"] = stable_cnt >= MIN_STABLE_SESSIONS
 
-            if is_win:
-                state["totalWins"] = int(state.get("totalWins", 0)) + 1
-                cur_s = int(state.get("currentStreak", 0))
-                state["currentStreak"] = cur_s + 1 if cur_s >= 0 else 1
-                state["maxWinStreak"] = max(int(state.get("maxWinStreak", 0)), state["currentStreak"])
-            else:
-                state["totalLosses"] = int(state.get("totalLosses", 0)) + 1
-                cur_s = int(state.get("currentStreak", 0))
-                state["currentStreak"] = cur_s - 1 if cur_s <= 0 else -1
-                state["maxLoseStreak"] = max(int(state.get("maxLoseStreak", 0)), abs(state["currentStreak"]))
+        if state["history"]:
+            latest = state["history"][-1]
+            by_issue = {x["issue"]: x for x in state["history"]}
 
-            r_name = pred["ruleName"]
-            rs = state.setdefault("ruleStats", {}).setdefault(r_name, {"wins": 0, "total": 0, "streakLose": 0})
-            rs["total"] += 1
-            if is_win:
-                rs["wins"] += 1
-                rs["streakLose"] = 0
-            else:
-                rs["streakLose"] += 1
+            # 1. Chấm kết quả phiên dự đoán trước đó & cập nhật Tổng Thắng / Tổng Thua
+            pred = state.get("activePrediction")
+            if pred and pred.get("ready") and pred.get("issue") in by_issue:
+                actual = by_issue[pred["issue"]]
+                is_win = pred["side"] == actual["result"]
+                delta = 0.95 if is_win else -1.0
+                state["netPnl"] = round(float(state.get("netPnl", 0.0)) + delta, 2)
 
-            for k, v in state["ruleStats"].items():
-                if k != r_name and v.get("streakLose", 0) >= 2:
-                    v["streakLose"] = 1
+                if is_win:
+                    state["totalWins"] = int(state.get("totalWins", 0)) + 1
+                    cur_s = int(state.get("currentStreak", 0))
+                    state["currentStreak"] = cur_s + 1 if cur_s >= 0 else 1
+                    state["maxWinStreak"] = max(int(state.get("maxWinStreak", 0)), state["currentStreak"])
+                else:
+                    state["totalLosses"] = int(state.get("totalLosses", 0)) + 1
+                    cur_s = int(state.get("currentStreak", 0))
+                    state["currentStreak"] = cur_s - 1 if cur_s <= 0 else -1
+                    state["maxLoseStreak"] = max(int(state.get("maxLoseStreak", 0)), abs(state["currentStreak"]))
 
-            state["evalLogs"].insert(0, {
-                "issue": actual["issue"],
-                "pickVi": pred["pickVi"],
-                "actualVi": vi(actual["result"]),
-                "numsText": actual["numsText"],
-                "confPct": pred["confPct"],
-                "ruleName": r_name,
-                "status": "WIN" if is_win else "LOSE",
-                "cumPnl": state["netPnl"],
-                "time": now_vn_str(),
-            })
-            state["activePrediction"] = None
+                r_name = pred["ruleName"]
+                rs = state.setdefault("ruleStats", {}).setdefault(r_name, {"wins": 0, "total": 0, "streakLose": 0})
+                rs["total"] += 1
+                if is_win:
+                    rs["wins"] += 1
+                    rs["streakLose"] = 0
+                else:
+                    rs["streakLose"] += 1
 
-        # 2. Xác định kỳ kế tiếp
-        next_issue = ""
-        try:
-            st_payload = fetch_json(API_STATE.format(ts=ts))
-            cur = st_payload.get("current") or (st_payload.get("data") or {}).get("current") or {}
-            cand = str(cur.get("issueNumber") or cur.get("issue") or "").strip()
-            if cand.isdigit() and int(cand) > int(latest["issue"]):
-                next_issue = cand
-        except Exception:
-            pass
+                for k, v in state["ruleStats"].items():
+                    if k != r_name and v.get("streakLose", 0) >= 2:
+                        v["streakLose"] = 1
 
-        if not next_issue:
-            next_issue = str(int(latest["issue"]) + 1)
+                state["evalLogs"].insert(0, {
+                    "issue": actual["issue"],
+                    "pickVi": pred["pickVi"],
+                    "actualVi": vi(actual["result"]),
+                    "numsText": actual["numsText"],
+                    "confPct": pred["confPct"],
+                    "ruleName": r_name,
+                    "status": "WIN" if is_win else "LOSE",
+                    "cumPnl": state["netPnl"],
+                    "time": now_vn_str(),
+                })
+                state["activePrediction"] = None
 
-        # 3. Phân tích & dự đoán (Chỉ mở khóa khi đủ >= 30 phiên ổn định)
-        cur_pred = state.get("activePrediction")
-        need_recalc = (
-            not cur_pred
-            or cur_pred.get("issue") != next_issue
-            or (not cur_pred.get("ready") and count_contiguous_tail(state["history"]) >= MIN_STABLE_SESSIONS)
-        )
+            # 2. Xác định kỳ kế tiếp
+            next_issue = fetch_current_issue_with_fallback(ts)
+            if not next_issue or not next_issue.isdigit() or int(next_issue) <= int(latest["issue"]):
+                next_issue = str(int(latest["issue"]) + 1)
 
-        if need_recalc:
-            new_pred = predict_next_issue(state, next_issue)
-            state["activePrediction"] = new_pred
-            stats = get_win_loss_summary(state)
-            if new_pred["ready"]:
-                msg = (
-                    f"🎯 <b>K3 1M • PHIÊN #{new_pred['issue']}</b>\n"
-                    f"👉 Dự đoán: <b>{new_pred['pickVi']}</b> (Tỉ lệ: <b>{new_pred['confPct']}%</b>)\n"
-                    f"🏷 Nhóm: <i>{new_pred['tier']}</i>\n"
-                    f"📐 Cầu bắt: <code>{new_pred['ruleName']}</code>\n"
-                    f"🎵 Nhịp gần: <code>{new_pred['recentBlocks']}</code>\n"
-                    f"📊 {new_pred['balanceInfo']} | Ổn định: {state['stableCount']}P\n"
-                    f"🏆 Thống kê: <b>{stats['totalWins']} Thắng</b> - <b>{stats['totalLosses']} Thua</b> (WR: <b>{stats['winRate']}%</b>) | Lũy kế: <b>{stats['netPnl']:+.2f} đv</b>"
-                )
-                print(re.sub(r"<[^>]+>", "", msg))
-                send_telegram(msg)
-            else:
-                print(f"[{now_vn_str()}] {new_pred['ruleName']}")
+            # 3. Phân tích & dự đoán (Chỉ mở khóa khi đủ >= 30 phiên ổn định)
+            cur_pred = state.get("activePrediction")
+            need_recalc = (
+                not cur_pred
+                or cur_pred.get("issue") != next_issue
+                or (not cur_pred.get("ready") and stable_cnt >= MIN_STABLE_SESSIONS)
+            )
+
+            if need_recalc:
+                new_pred = predict_next_issue(state, next_issue)
+                state["activePrediction"] = new_pred
+                stats = get_win_loss_summary(state)
+                if new_pred["ready"]:
+                    msg = (
+                        f"🎯 <b>K3 1M • PHIÊN #{new_pred['issue']}</b>\n"
+                        f"👉 Dự đoán: <b>{new_pred['pickVi']}</b> (Tỉ lệ: <b>{new_pred['confPct']}%</b>)\n"
+                        f"🏷 Nhóm: <i>{new_pred['tier']}</i>\n"
+                        f"📐 Cầu bắt: <code>{new_pred['ruleName']}</code>\n"
+                        f"🎵 Nhịp gần: <code>{new_pred['recentBlocks']}</code>\n"
+                        f"📊 {new_pred['balanceInfo']} | Ổn định: {state['stableCount']}P\n"
+                        f"🏆 Thống kê: <b>{stats['totalWins']} Thắng</b> - <b>{stats['totalLosses']} Thua</b> (WR: <b>{stats['winRate']}%</b>) | Lũy kế: <b>{stats['netPnl']:+.2f} đv</b>"
+                    )
+                    print(re.sub(r"<[^>]+>", "", msg))
+                    send_telegram(msg)
+                else:
+                    print(f"[{now_vn_str()}] {new_pred['ruleName']}")
+        else:
+            state["activePrediction"] = predict_next_issue(state, "--")
 
         save_state(state)
         if added_count > 0:
             stats = get_win_loss_summary(state)
             print(
                 f"[{now_vn_str()}] +Nạp {added_count}P | Tổng học: {len(state['history'])}P | "
-                f"Thắng/Thua: {stats['totalWins']}W-{stats['totalLosses']}L ({stats['winRate']}%)"
+                f"Ổn định: {state['stableCount']}P | Thắng/Thua: {stats['totalWins']}W-{stats['totalLosses']}L ({stats['winRate']}%)"
             )
 
 
@@ -697,13 +745,15 @@ async function refresh() {
     const d = await res.json();
     const p = d.prediction || {};
     const st = d.stats || {};
+    const stable = d.stableCount ?? 0;
+    const reqMin = d.minRequired ?? 30;
 
     const badge = document.getElementById('statusBadge');
     badge.className = 'badge ' + (p.ready ? 'ok' : 'wait');
-    badge.textContent = p.ready ? `SẴN SÀNG (${d.stableCount}P ổn định)` : `NẠP ỔN ĐỊNH (${d.stableCount}/30)`;
+    badge.textContent = p.ready ? `SẴN SÀNG (${stable}P ổn định)` : `NẠP ỔN ĐỊNH (${stable}/${reqMin})`;
 
     document.getElementById('metaInfo').textContent =
-      `Cập nhật: ${d.updatedAt} | Tổng học: ${d.totalHistory} phiên | Đã chốt: ${st.totalEvaluated || 0} phiên`;
+      `Cập nhật: ${d.updatedAt || '--'} | Tổng học: ${d.totalHistory ?? 0} phiên | Đã chốt: ${st.totalEvaluated ?? 0} phiên`;
 
     document.getElementById('stWin').textContent = st.totalWins ?? 0;
     document.getElementById('stLose').textContent = st.totalLosses ?? 0;
@@ -716,7 +766,8 @@ async function refresh() {
     pnlEl.title = `Chuỗi hiện tại: ${st.streakText || 0} | Max Thắng: ${st.maxWinStreak || 0} | Max Thua: ${st.maxLoseStreak || 0}`;
 
     if (!p.ready) {
-      document.getElementById('predBox').innerHTML = `<div style="color:#fbbf24;font-weight:700;font-size:18px;">⏳ ${p.ruleName}</div>`;
+      const waitMsg = p.ruleName || `Đang nạp dữ liệu & chờ đủ ${reqMin} phiên ổn định (${stable}/${reqMin})`;
+      document.getElementById('predBox').innerHTML = `<div style="color:#fbbf24;font-weight:700;font-size:18px;">⏳ ${waitMsg}</div>`;
     } else {
       const cls = p.side === 'LON' ? 'pick-lon' : 'pick-nho';
       document.getElementById('predBox').innerHTML = `
