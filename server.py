@@ -5,6 +5,7 @@ import subprocess
 import threading
 import time
 import urllib.request
+import urllib.error
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
@@ -20,17 +21,17 @@ HISTORY_ENDPOINTS = [
     "https://api.bdg88zf.com/api/webapi/GetK3HistoryIssue?pageNo=1&pageSize=100&ts={ts}",
 ]
 
-STATE_FILE = "k3_state.json"
+STATE_FILE = os.getenv("STATE_FILE", "k3_state.json").strip() or "k3_state.json"
 
 HOST = os.getenv("HOST", "0.0.0.0")
-PORT = int(os.getenv("PORT", "8080"))
+PORT = int(os.getenv("PORT", "10000"))
 MIN_STABLE_SESSIONS = 30  # Bắt buộc đủ 30 phiên liên tục ổn định mới phân tích & dự đoán
-POLL_INTERVAL = 3.0       # Nạp dữ liệu liên tục mỗi 3 giây
+POLL_INTERVAL = max(8.0, float(os.getenv("POLL_INTERVAL", "12")))  # Không polling dồn dập
 
 # Tùy chọn Telegram & Public Tunnel
 TG_BOT_TOKEN = os.getenv("TG_BOT_TOKEN", "").strip()
 TG_CHAT_ID = os.getenv("TG_CHAT_ID", "").strip()
-ENABLE_TUNNEL = os.getenv("ENABLE_TUNNEL", "0").strip() == "1"
+ENABLE_TUNNEL = os.getenv("ENABLE_TUNNEL", "0").strip() == "1" and not os.getenv("RENDER")
 
 LON = "LON"
 NHO = "NHO"
@@ -54,22 +55,77 @@ def code(side):
     return "L" if side == LON else "N"
 
 
+# Trạng thái kết nối dùng cho /health và /api/status
+NETWORK_STATUS = {
+    "lastSuccessAt": None,
+    "lastAttemptAt": None,
+    "lastError": None,
+    "lastHttpStatus": None,
+    "lastSource": None,
+    "consecutiveFailures": 0,
+}
+NETWORK_LOCK = threading.Lock()
+
+
+def _record_network(**kwargs):
+    with NETWORK_LOCK:
+        NETWORK_STATUS.update(kwargs)
+
+
 def fetch_json(url, timeout=10):
+    """GET JSON có timeout, nhận diện HTTP status; không cố vượt cơ chế chặn của nguồn."""
+    _record_network(lastAttemptAt=now_vn_str(), lastSource=url, lastHttpStatus=None)
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-            "Accept": "application/json, text/plain, */*",
-            "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
-            "Origin": "https://draw.ar-lottery01.com",
-            "Referer": "https://draw.ar-lottery01.com/",
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
+            "User-Agent": "Mozilla/5.0 (compatible; K3Dashboard/1.0)",
+            "Accept": "application/json",
+            "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.7",
         },
+        method="GET",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
-        return json.loads(raw)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            raw = resp.read().decode("utf-8", errors="replace")
+            payload = json.loads(raw)
+            if not isinstance(payload, (dict, list)):
+                raise ValueError("API trả về JSON không đúng cấu trúc")
+            _record_network(
+                lastSuccessAt=now_vn_str(),
+                lastError=None,
+                lastHttpStatus=status,
+                consecutiveFailures=0,
+            )
+            return payload
+    except urllib.error.HTTPError as exc:
+        detail = f"HTTP {exc.code}"
+        try:
+            body = exc.read(300).decode("utf-8", errors="replace")
+            if body:
+                detail += f": {body[:200]}"
+        except Exception:
+            pass
+        _record_network(
+            lastError=detail,
+            lastHttpStatus=exc.code,
+            consecutiveFailures=NETWORK_STATUS["consecutiveFailures"] + 1,
+        )
+        raise RuntimeError(detail) from exc
+    except urllib.error.URLError as exc:
+        detail = f"Network error: {getattr(exc, 'reason', exc)}"
+        _record_network(
+            lastError=detail,
+            consecutiveFailures=NETWORK_STATUS["consecutiveFailures"] + 1,
+        )
+        raise RuntimeError(detail) from exc
+    except (TimeoutError, json.JSONDecodeError, ValueError) as exc:
+        detail = f"{type(exc).__name__}: {exc}"
+        _record_network(
+            lastError=detail,
+            consecutiveFailures=NETWORK_STATUS["consecutiveFailures"] + 1,
+        )
+        raise
 
 
 def parse_item(item):
@@ -214,6 +270,8 @@ def save_state(state):
     state["updatedAt"] = now_vn_str()
     state["history"] = state["history"][-800:]
     state["evalLogs"] = state["evalLogs"][:300]
+    parent = os.path.dirname(os.path.abspath(STATE_FILE))
+    os.makedirs(parent, exist_ok=True)
     tmp_file = f"{STATE_FILE}.tmp"
     with open(tmp_file, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
@@ -641,13 +699,26 @@ def run_cycle():
 
 
 def background_worker():
-    """Luồng chạy nền nạp & học dữ liệu liên tục."""
+    """Luồng nền có backoff cả khi hàm lấy dữ liệu trả danh sách rỗng."""
+    failures = 0
     while True:
         try:
             run_cycle()
+            with NETWORK_LOCK:
+                net_failures = int(NETWORK_STATUS.get("consecutiveFailures", 0))
+                net_error = NETWORK_STATUS.get("lastError")
+            if net_failures:
+                failures = min(max(failures + 1, net_failures), 6)
+                delay = min(POLL_INTERVAL * (2 ** failures), 180)
+                print(f"[API WARN] {net_error or 'Nguồn chưa phản hồi'} | thử lại sau {delay:.0f}s")
+            else:
+                failures = 0
+                delay = POLL_INTERVAL
         except Exception as err:
-            print(f"[WORKER ERR] {err}")
-        time.sleep(POLL_INTERVAL)
+            failures = min(failures + 1, 6)
+            delay = min(POLL_INTERVAL * (2 ** failures), 180)
+            print(f"[WORKER ERR] {err} | thử lại sau {delay:.0f}s")
+        time.sleep(delay)
 
 
 def start_public_tunnel(port):
@@ -789,10 +860,18 @@ async function refresh() {
         <td class="${x.status === 'WIN' ? 'win' : 'lose'}">${x.status}</td>
       </tr>
     `).join('');
-  } catch (e) {}
+  } catch (e) {
+    const badge = document.getElementById('statusBadge');
+    if (badge) {
+      badge.className = 'badge wait';
+      badge.textContent = 'MẤT KẾT NỐI BACKEND';
+    }
+    const box = document.getElementById('predBox');
+    if (box) box.textContent = 'Không đọc được backend. Kiểm tra URL backend, HTTPS và CORS.';
+  }
 }
 refresh();
-setInterval(refresh, 3000);
+setInterval(refresh, 5000);
 </script>
 </body>
 </html>
@@ -804,11 +883,20 @@ class K3RequestHandler(BaseHTTPRequestHandler):
         body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Access-Control-Allow-Origin", os.getenv("ALLOWED_ORIGIN", "*"))
+        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", os.getenv("ALLOWED_ORIGIN", "*"))
+        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
 
     def _send_html(self, html):
         body = html.encode("utf-8")
@@ -827,6 +915,14 @@ class K3RequestHandler(BaseHTTPRequestHandler):
 
         if path == "/" or path == "/index.html":
             self._send_html(DASHBOARD_HTML)
+        elif path == "/health":
+            with NETWORK_LOCK:
+                net = dict(NETWORK_STATUS)
+            self._send_json({"status": "ok", "service": "k3-backend", "time": now_vn_str(), "network": net})
+        elif path == "/api/status":
+            with NETWORK_LOCK:
+                net = dict(NETWORK_STATUS)
+            self._send_json({"status": "ok", "network": net, "pollInterval": POLL_INTERVAL})
         elif path == "/api/predict":
             self._send_json({
                 "status": "ok",
